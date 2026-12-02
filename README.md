@@ -1,5 +1,7 @@
 # BoltClip
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Fast, offline macOS menu bar clipboard history manager by **DouwanTech** (MIT License).
 
 Built cleanly from scratch in Swift 6 + AppKit + SQLite + Apple Vision — zero external dependencies, zero network requests, zero telemetry.
@@ -52,7 +54,7 @@ swift test
 All tools share the same Homebrew tap (`douwantech/tap`):
 
 - **[BoltDisplay](https://boltdisplay.com/)** — Turn an idle Mac into a 5K wired external display and studio peripheral (`brew install --cask douwantech/tap/boltdisplay`)
-- **[ship](https://github.com/douwantech/ship)** — iOS & macOS release and notarization CLI built on `asc` (`brew install --cask douwantech/tap/ship`)
+- **[ship](https://github.com/douwantech/ship)** — iOS & macOS release and notarization CLI built on `asc` (`brew install douwantech/tap/ship`)
 
 ## License
 
