@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  pull_request:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Check whether release already exists
+        id: check_release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Developer ID certificate
+        if: steps.check_release.outputs.exists != 'true'
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          printf '%s' "$MACOS_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/identity.p12"
+          security import "$RUNNER_TEMP/identity.p12" -k "$KEYCHAIN" -P "$MACOS_SIGN_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/identity.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+      - name: Write notarization API key
+        if: github.ref_type == 'tag' && steps.check_release.outputs.exists != 'true'
+        env:
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+        run: printf '%s' "$MACOS_NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Build and package
+        if: steps.check_release.outputs.exists != 'true'
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '1.0.0' }}
+          NOTARY_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: ./scripts/build-app.sh ${{ github.ref_type == 'tag' && '--package' || '' }}
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' && steps.check_release.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "dist/BoltClip-$VERSION.dmg" \
+            --verify-tag --generate-notes --title "BoltClip $VERSION"
+
+      - name: Update Homebrew Tap Cask
+        if: github.ref_type == 'tag' && steps.check_release.outputs.exists != 'true'
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA256="$(shasum -a 256 "dist/BoltClip-$VERSION.dmg" | awk '{print $1}')"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > ~/.ssh/tap_deploy_key
+          chmod 600 ~/.ssh/tap_deploy_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_deploy_key -o IdentitiesOnly=yes" \
+            git clone --depth 1 git@github.com:douwantech/homebrew-tap.git "$RUNNER_TEMP/homebrew-tap"
+
+          cat > "$RUNNER_TEMP/homebrew-tap/Casks/boltclip.rb" <<EOF
+          cask "boltclip" do
+            version "${VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/douwantech/boltclip/releases/download/v#{version}/BoltClip-#{version}.dmg"
+            name "BoltClip"
+            desc "Fast offline macOS menu bar clipboard history manager with image OCR"
+            homepage "https://github.com/douwantech/boltclip"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            depends_on macos: ">= :sonoma"
+
+            app "BoltClip.app"
+
+            uninstall quit: "com.boltclip.app"
+
+            zap trash: [
+              "~/Library/Application Support/com.boltclip.app",
+              "~/Library/Preferences/com.boltclip.app.plist",
+            ]
+          end
+          EOF
+
+          git -C "$RUNNER_TEMP/homebrew-tap" config user.name "github-actions[bot]"
+          git -C "$RUNNER_TEMP/homebrew-tap" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$RUNNER_TEMP/homebrew-tap" add Casks/boltclip.rb
+          if ! git -C "$RUNNER_TEMP/homebrew-tap" diff --cached --quiet; then
+            git -C "$RUNNER_TEMP/homebrew-tap" commit -m "Update boltclip cask to ${VERSION}"
+            GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_deploy_key -o IdentitiesOnly=yes" \
+              git -C "$RUNNER_TEMP/homebrew-tap" push origin HEAD
+          fi
+
+      - name: Cleanup signing credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/identity.p12" ~/.ssh/tap_deploy_key
