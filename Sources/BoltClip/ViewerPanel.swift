@@ -55,6 +55,9 @@ private final class ClipRowCellView: NSTableCellView {
 
 @MainActor
 public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    private static let panelSize = NSSize(width: 780, height: 480)
+    private static let listPaneWidth: CGFloat = 330
+
     private let database: HistoryDatabase
     private let imageVault: ImageVault
     private let settingsStore: SettingsStore
@@ -103,7 +106,7 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         self.onDelete = onDelete
 
         self.panel = FloatingViewerPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 470),
+            contentRect: NSRect(origin: .zero, size: Self.panelSize),
             styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -159,6 +162,7 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
 
     private func configurePanel() {
         panel.delegate = self
+        panel.appearance = nil // Strictly follow macOS Light / Dark appearance.
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isFloatingPanel = true
@@ -168,21 +172,24 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
-        panel.isMovableByWindowBackground = true
+        panel.isMovable = false
+        panel.isMovableByWindowBackground = false
+        panel.minSize = Self.panelSize
+        panel.maxSize = Self.panelSize
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
     }
 
     private func buildLayout() {
-        let visualEffect = NSVisualEffectView()
-        visualEffect.material = .hudWindow
-        visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .active
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 14
-        visualEffect.layer?.masksToBounds = true
-        panel.contentView = visualEffect
+        let rootView = NSVisualEffectView(frame: NSRect(origin: .zero, size: Self.panelSize))
+        rootView.material = .windowBackground
+        rootView.blendingMode = .withinWindow
+        rootView.state = .active
+        rootView.wantsLayer = true
+        rootView.layer?.cornerRadius = 14
+        rootView.layer?.masksToBounds = true
+        panel.contentView = rootView
 
         // Search bar
         let searchContainer = NSView()
@@ -198,7 +205,8 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 17)
+        searchField.font = .systemFont(ofSize: 16)
+        searchField.textColor = .labelColor
         searchField.delegate = self
 
         let topSeparator = NSBox()
@@ -231,15 +239,23 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         middleSeparator.translatesAutoresizingMaskIntoConstraints = false
         middleSeparator.boxType = .separator
 
-        // Right preview pane
-        let previewContainer = NSView()
-        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+        // Right preview pane (adaptive bright surface in Light Mode, dark surface in Dark Mode)
+        let previewBox = NSBox()
+        previewBox.translatesAutoresizingMaskIntoConstraints = false
+        previewBox.boxType = .custom
+        previewBox.borderType = .noBorder
+        previewBox.fillColor = .textBackgroundColor
+        previewBox.contentViewMargins = .zero
+
+        let previewContainer = previewBox.contentView ?? NSView()
+        previewBox.contentView = previewContainer
 
         previewTextView.isEditable = false
         previewTextView.isSelectable = true
         previewTextView.drawsBackground = false
+        previewTextView.textColor = .labelColor
         previewTextView.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        previewTextView.textContainerInset = NSSize(width: 10, height: 10)
+        previewTextView.textContainerInset = NSSize(width: 12, height: 12)
         previewTextView.autoresizingMask = [.width]
 
         previewTextScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -247,21 +263,28 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         previewTextScroll.hasVerticalScroller = true
         previewTextScroll.drawsBackground = false
 
+        // Keep low hugging/compression priorities so large Retina images never resize the panel.
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
         previewImageView.imageScaling = .scaleProportionallyDown
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         previewImageView.isHidden = true
 
         previewOCRLabel.translatesAutoresizingMaskIntoConstraints = false
         previewOCRLabel.font = .systemFont(ofSize: 11.5)
         previewOCRLabel.textColor = .secondaryLabelColor
-        previewOCRLabel.maximumNumberOfLines = 4
+        previewOCRLabel.maximumNumberOfLines = 3
         previewOCRLabel.lineBreakMode = .byTruncatingTail
+        previewOCRLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         previewOCRLabel.isHidden = true
 
         previewMetaLabel.translatesAutoresizingMaskIntoConstraints = false
         previewMetaLabel.font = .systemFont(ofSize: 11)
         previewMetaLabel.textColor = .secondaryLabelColor
         previewMetaLabel.lineBreakMode = .byTruncatingMiddle
+        previewMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         previewContainer.addSubview(previewTextScroll)
         previewContainer.addSubview(previewImageView)
@@ -276,19 +299,23 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
         hintLabel.font = .systemFont(ofSize: 11)
         hintLabel.textColor = .secondaryLabelColor
+        hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        visualEffect.addSubview(searchContainer)
-        visualEffect.addSubview(topSeparator)
-        visualEffect.addSubview(scrollView)
-        visualEffect.addSubview(middleSeparator)
-        visualEffect.addSubview(previewContainer)
-        visualEffect.addSubview(bottomSeparator)
-        visualEffect.addSubview(hintLabel)
+        rootView.addSubview(searchContainer)
+        rootView.addSubview(topSeparator)
+        rootView.addSubview(scrollView)
+        rootView.addSubview(middleSeparator)
+        rootView.addSubview(previewBox)
+        rootView.addSubview(bottomSeparator)
+        rootView.addSubview(hintLabel)
 
         NSLayoutConstraint.activate([
-            searchContainer.topAnchor.constraint(equalTo: visualEffect.topAnchor, constant: 10),
-            searchContainer.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 14),
-            searchContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -14),
+            rootView.widthAnchor.constraint(equalToConstant: Self.panelSize.width),
+            rootView.heightAnchor.constraint(equalToConstant: Self.panelSize.height),
+
+            searchContainer.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 10),
+            searchContainer.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 14),
+            searchContainer.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
             searchContainer.heightAnchor.constraint(equalToConstant: 36),
 
             searchIcon.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor, constant: 2),
@@ -301,23 +328,23 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
             searchField.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
 
             topSeparator.topAnchor.constraint(equalTo: searchContainer.bottomAnchor, constant: 8),
-            topSeparator.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            topSeparator.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            topSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            topSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
 
             scrollView.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomSeparator.topAnchor),
-            scrollView.widthAnchor.constraint(equalToConstant: 350),
+            scrollView.widthAnchor.constraint(equalToConstant: Self.listPaneWidth),
 
             middleSeparator.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
             middleSeparator.bottomAnchor.constraint(equalTo: bottomSeparator.topAnchor),
             middleSeparator.leadingAnchor.constraint(equalTo: scrollView.trailingAnchor),
             middleSeparator.widthAnchor.constraint(equalToConstant: 1),
 
-            previewContainer.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
-            previewContainer.leadingAnchor.constraint(equalTo: middleSeparator.trailingAnchor),
-            previewContainer.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
-            previewContainer.bottomAnchor.constraint(equalTo: bottomSeparator.topAnchor),
+            previewBox.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
+            previewBox.leadingAnchor.constraint(equalTo: middleSeparator.trailingAnchor),
+            previewBox.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            previewBox.bottomAnchor.constraint(equalTo: bottomSeparator.topAnchor),
 
             previewTextScroll.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 4),
             previewTextScroll.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 4),
@@ -337,27 +364,28 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
             previewMetaLabel.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -14),
             previewMetaLabel.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -8),
 
-            bottomSeparator.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            bottomSeparator.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            bottomSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            bottomSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
             bottomSeparator.bottomAnchor.constraint(equalTo: hintLabel.topAnchor, constant: -7),
 
-            hintLabel.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 14),
-            hintLabel.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -14),
-            hintLabel.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor, constant: -8),
+            hintLabel.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 14),
+            hintLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
+            hintLabel.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -8),
         ])
     }
 
     private func centerOnActiveScreen() {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let size = Self.panelSize
         guard let visible = screen?.visibleFrame else {
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
             panel.center()
             return
         }
-        let size = panel.frame.size
         let x = visible.midX - size.width / 2
         let y = visible.minY + (visible.height - size.height) * 0.62
-        panel.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
+        panel.setFrame(NSRect(origin: NSPoint(x: round(x), y: round(y)), size: size), display: true)
     }
 
     // MARK: - Data & Selection
