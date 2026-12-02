@@ -16,6 +16,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var viewer: ViewerPanelController!
     private var settingsWindow: NSWindow?
     private var settingsViewModel: SettingsViewModel?
+    private var aboutWindow: NSWindow?
     private var purgeTimer: Timer?
 
     private var pauseMenuItem: NSMenuItem?
@@ -134,6 +135,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         menu.addItem(.separator())
 
+        let aboutItem = NSMenuItem(title: "About BoltClip", action: #selector(handleOpenAbout), keyEquivalent: "")
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -192,6 +197,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    @objc private func handleOpenAbout() {
+        openAbout()
+    }
+
     @objc private func handleOpenSettings() {
         openSettings()
     }
@@ -240,6 +249,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func openAbout() {
+        if let existing = aboutWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: AboutView())
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "About BoltClip"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        aboutWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
     private func openSettings() {
         if let existing = settingsWindow {
             settingsViewModel?.refreshPermissions()
@@ -253,7 +281,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         settingsViewModel = vm
 
-        let hosting = NSHostingController(rootView: SettingsView(viewModel: vm))
+        let hosting = NSHostingController(rootView: SettingsView(viewModel: vm, onOpenAbout: { [weak self] in
+            self?.openAbout()
+        }))
         let window = NSWindow(contentViewController: hosting)
         window.title = "BoltClip Settings"
         window.styleMask = [.titled, .closable]

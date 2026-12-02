@@ -243,7 +243,7 @@ public final class ViewerPanelController: NSObject, NSWindowDelegate, NSTableVie
         let previewBox = NSBox()
         previewBox.translatesAutoresizingMaskIntoConstraints = false
         previewBox.boxType = .custom
-        previewBox.borderType = .noBorder
+        previewBox.borderWidth = 0
         previewBox.fillColor = .textBackgroundColor
         previewBox.contentViewMargins = .zero
 

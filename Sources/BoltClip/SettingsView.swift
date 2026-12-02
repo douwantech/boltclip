@@ -161,6 +161,7 @@ final class SettingsViewModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
+    var onOpenAbout: () -> Void = {}
 
     private let maxLengthChoices: [(String, Int)] = [
         ("100,000 chars", 100_000),
@@ -283,6 +284,9 @@ struct SettingsView: View {
                     Text("BoltClip \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") · MIT License · DouwanTech")
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button("About…") {
+                        onOpenAbout()
+                    }
                     Button("Reveal Data Folder") {
                         NSWorkspace.shared.open(BoltClipPaths.appSupportDirectory)
                     }
