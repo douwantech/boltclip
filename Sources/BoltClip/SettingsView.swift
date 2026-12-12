@@ -7,49 +7,74 @@ import SwiftUI
 @MainActor
 final class SettingsViewModel: ObservableObject {
     private let store: SettingsStore
-    private let onHotKeyChanged: (HotKeyCombo) -> Void
+    private let onHotKeyChanged: (HotKeyCombo) -> Bool
+    private let onRecordingStarted: () -> Void
+    private let onRetentionChanged: () -> Void
+    private let onClearAll: () -> Void
 
-    @Published var recordText: Bool
-    @Published var recordImages: Bool
-    @Published var recordFiles: Bool
-    @Published var textRetention: RetentionPeriod
-    @Published var imageRetention: RetentionPeriod
-    @Published var filesRetention: RetentionPeriod
-    @Published var autoPasteOnReturn: Bool
-    @Published var moveToTopOnUse: Bool
-    @Published var ignoreConcealedContent: Bool
-    @Published var ignoreUniversalClipboard: Bool
-    @Published var maxTextLength: Int
-    @Published var ignoredBundleIDs: [String]
-    @Published var viewerHotKey: HotKeyCombo
-    @Published var launchAtLogin: Bool
-    @Published var hasAccessibility: Bool
-    @Published var isRecordingHotKey: Bool = false
+    @Published var recordText: Bool { didSet { persist() } }
+    @Published var recordImages: Bool { didSet { persist() } }
+    @Published var recordFiles: Bool { didSet { persist() } }
+    @Published var textRetention: RetentionPeriod { didSet { persistRetention() } }
+    @Published var imageRetention: RetentionPeriod { didSet { persistRetention() } }
+    @Published var filesRetention: RetentionPeriod { didSet { persistRetention() } }
+    @Published var autoPasteOnReturn: Bool { didSet { persist() } }
+    @Published var moveToTopOnUse: Bool { didSet { persist() } }
+    @Published var ignoreConcealedContent: Bool { didSet { persist() } }
+    @Published var ignoreRemoteTextAndImages: Bool { didSet { persist() } }
+    @Published var ignoreRemoteFiles: Bool { didSet { persist() } }
+    @Published var maxTextLength: Int { didSet { persist() } }
+    @Published private(set) var ignoredApps: [String: String]
+    @Published private(set) var viewerHotKey: HotKeyCombo
+    @Published private(set) var hotKeyFailed: Bool
+    @Published private(set) var launchAtLogin: Bool
+    @Published private(set) var hasAccessibility: Bool
+    @Published private(set) var isRecordingHotKey = false
 
     private var recordMonitor: Any?
+    private var loading = false
+    /// Key presses are recorded only from this window.
+    weak var window: NSWindow?
 
-    init(store: SettingsStore, onHotKeyChanged: @escaping (HotKeyCombo) -> Void) {
+    init(
+        store: SettingsStore,
+        hotKeyFailed: Bool,
+        onHotKeyChanged: @escaping (HotKeyCombo) -> Bool,
+        onRecordingStarted: @escaping () -> Void,
+        onRetentionChanged: @escaping () -> Void,
+        onClearAll: @escaping () -> Void
+    ) {
         self.store = store
         self.onHotKeyChanged = onHotKeyChanged
+        self.onRecordingStarted = onRecordingStarted
+        self.onRetentionChanged = onRetentionChanged
+        self.onClearAll = onClearAll
         let s = store.current
-        self.recordText = s.recordText
-        self.recordImages = s.recordImages
-        self.recordFiles = s.recordFiles
-        self.textRetention = s.textRetention
-        self.imageRetention = s.imageRetention
-        self.filesRetention = s.filesRetention
-        self.autoPasteOnReturn = s.autoPasteOnReturn
-        self.moveToTopOnUse = s.moveToTopOnUse
-        self.ignoreConcealedContent = s.ignoreConcealedContent
-        self.ignoreUniversalClipboard = s.ignoreUniversalClipboard
-        self.maxTextLength = s.maxTextLength
-        self.ignoredBundleIDs = s.ignoredBundleIDs
-        self.viewerHotKey = s.viewerHotKey
-        self.launchAtLogin = SMAppService.mainApp.status == .enabled
-        self.hasAccessibility = PasteDispatcher.hasAccessibilityPermission(prompt: false)
+        recordText = s.recordText
+        recordImages = s.recordImages
+        recordFiles = s.recordFiles
+        textRetention = s.textRetention
+        imageRetention = s.imageRetention
+        filesRetention = s.filesRetention
+        autoPasteOnReturn = s.autoPasteOnReturn
+        moveToTopOnUse = s.moveToTopOnUse
+        ignoreConcealedContent = s.ignoreConcealedContent
+        ignoreRemoteTextAndImages = s.ignoreRemoteTextAndImages
+        ignoreRemoteFiles = s.ignoreRemoteFiles
+        maxTextLength = s.maxTextLength
+        ignoredApps = s.ignoredApps
+        viewerHotKey = s.viewerHotKey
+        self.hotKeyFailed = hotKeyFailed
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        hasAccessibility = KeySender.hasAccessibilityPermission(prompt: false)
     }
 
-    func persist() {
+    var sortedIgnoredApps: [(bundleID: String, name: String)] {
+        ignoredApps.map { ($0.key, $0.value) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func persist() {
+        guard !loading else { return }
         store.update { s in
             s.recordText = recordText
             s.recordImages = recordImages
@@ -60,11 +85,25 @@ final class SettingsViewModel: ObservableObject {
             s.autoPasteOnReturn = autoPasteOnReturn
             s.moveToTopOnUse = moveToTopOnUse
             s.ignoreConcealedContent = ignoreConcealedContent
-            s.ignoreUniversalClipboard = ignoreUniversalClipboard
+            s.ignoreRemoteTextAndImages = ignoreRemoteTextAndImages
+            s.ignoreRemoteFiles = ignoreRemoteFiles
             s.maxTextLength = maxTextLength
-            s.ignoredBundleIDs = ignoredBundleIDs
+            s.ignoredApps = ignoredApps
             s.viewerHotKey = viewerHotKey
         }
+    }
+
+    /// Changing a retention period prunes right away.
+    private func persistRetention() {
+        guard !loading else { return }
+        persist()
+        onRetentionChanged()
+    }
+
+    func refresh(hotKeyFailed: Bool) {
+        self.hotKeyFailed = hotKeyFailed
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        refreshPermissions()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -75,40 +114,49 @@ final class SettingsViewModel: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            // Reflect actual system state if registration fails (e.g., unsigned debug run).
+            // Fall through: the toggle snaps back to the real state.
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
     func refreshPermissions() {
-        hasAccessibility = PasteDispatcher.hasAccessibilityPermission(prompt: false)
+        hasAccessibility = KeySender.hasAccessibilityPermission(prompt: false)
     }
 
     func requestAccessibility() {
-        _ = PasteDispatcher.hasAccessibilityPermission(prompt: true)
+        _ = KeySender.hasAccessibilityPermission(prompt: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.refreshPermissions()
         }
     }
 
+    func clearAll() {
+        onClearAll()
+    }
+
+    // MARK: Shortcut recorder
+
+    /// While recording, the global hotkey is unregistered so its own key combination can be recorded, and only
+    /// key presses in the Settings window count. Stopping for any reason registers the saved hotkey again.
     func toggleHotKeyRecording() {
         if isRecordingHotKey {
             stopRecordingHotKey()
             return
         }
         isRecordingHotKey = true
+        onRecordingStarted()
         recordMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-            if event.keyCode == 53 {
+            guard let self, let window = self.window, event.window === window else { return event }
+            let carbonMods = Self.carbonModifiers(from: event.modifierFlags)
+            if event.keyCode == UInt16(kVK_Escape) && carbonMods == 0 {
                 self.stopRecordingHotKey()
                 return nil
             }
-            let carbonMods = Self.carbonModifiers(from: event.modifierFlags)
-            guard carbonMods != 0 else { return nil }
-            let combo = HotKeyCombo(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
-            self.viewerHotKey = combo
+            // Needs ⌘, ⌥ or ⌃; only F1–F20 may be used on their own. Anything else is swallowed.
+            guard HotKeyCombo.isAcceptable(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods) else { return nil }
+            // Saved first, then registered when recording stops.
+            self.viewerHotKey = HotKeyCombo(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
             self.persist()
-            self.onHotKeyChanged(combo)
             self.stopRecordingHotKey()
             return nil
         }
@@ -118,43 +166,53 @@ final class SettingsViewModel: ObservableObject {
         stopRecordingHotKey()
         viewerHotKey = .defaultViewer
         persist()
-        onHotKeyChanged(.defaultViewer)
+        hotKeyFailed = !onHotKeyChanged(.defaultViewer)
     }
 
+    /// If registration fails no hotkey is active and a warning is shown.
     func stopRecordingHotKey() {
+        guard isRecordingHotKey else { return }
         isRecordingHotKey = false
         if let monitor = recordMonitor {
             NSEvent.removeMonitor(monitor)
             recordMonitor = nil
         }
+        hotKeyFailed = !onHotKeyChanged(viewerHotKey)
     }
+
+    // MARK: Ignored apps
 
     func addIgnoredAppFromPanel() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK,
-           let url = panel.url,
-           let bundleID = Bundle(url: url)?.bundleIdentifier,
-           !ignoredBundleIDs.contains(bundleID)
-        {
-            ignoredBundleIDs.append(bundleID)
-            persist()
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier
+        else {
+            return
         }
+        ignoredApps[bundleID] = url.deletingPathExtension().lastPathComponent
+        persist()
     }
 
     func removeIgnoredApp(_ bundleID: String) {
-        ignoredBundleIDs.removeAll { $0 == bundleID }
+        ignoredApps[bundleID] = nil
+        persist()
+    }
+
+    func restoreDefaultIgnoredApps() {
+        ignoredApps = ClipSettings.defaultIgnoredApps
         persist()
     }
 
     private static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
         var mask: UInt32 = 0
-        if flags.contains(.command) { mask |= UInt32(cmdKey) }
-        if flags.contains(.option) { mask |= UInt32(optionKey) }
-        if flags.contains(.shift) { mask |= UInt32(shiftKey) }
-        if flags.contains(.control) { mask |= UInt32(controlKey) }
+        if flags.contains(.command) { mask |= HotKeyCombo.commandMask }
+        if flags.contains(.option) { mask |= HotKeyCombo.optionMask }
+        if flags.contains(.shift) { mask |= HotKeyCombo.shiftMask }
+        if flags.contains(.control) { mask |= HotKeyCombo.controlMask }
         return mask
     }
 }
@@ -164,88 +222,89 @@ struct SettingsView: View {
     var onOpenAbout: () -> Void = {}
 
     private let maxLengthChoices: [(String, Int)] = [
-        ("100,000 chars", 100_000),
-        ("500,000 chars", 500_000),
-        ("2,000,000 chars", 2_000_000),
+        ("64k characters", 64_000),
+        ("256k characters", 256_000),
+        ("1M characters", 1_000_000),
+        ("4M characters", 4_000_000),
     ]
 
     var body: some View {
         Form {
-            Section("History") {
-                HStack {
-                    Toggle("Keep Plain Text", isOn: $viewModel.recordText)
-                    Spacer()
-                    Picker("", selection: $viewModel.textRetention) {
-                        ForEach(RetentionPeriod.allCases) { period in
-                            Text(period.displayName).tag(period)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 120)
-                    .disabled(!viewModel.recordText)
-                }
-                HStack {
-                    Toggle("Keep Images (with offline OCR)", isOn: $viewModel.recordImages)
-                    Spacer()
-                    Picker("", selection: $viewModel.imageRetention) {
-                        ForEach(RetentionPeriod.allCases) { period in
-                            Text(period.displayName).tag(period)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 120)
-                    .disabled(!viewModel.recordImages)
-                }
-                HStack {
-                    Toggle("Keep File Lists", isOn: $viewModel.recordFiles)
-                    Spacer()
-                    Picker("", selection: $viewModel.filesRetention) {
-                        ForEach(RetentionPeriod.allCases) { period in
-                            Text(period.displayName).tag(period)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 120)
-                    .disabled(!viewModel.recordFiles)
-                }
-                Picker("Maximum Text Length", selection: $viewModel.maxTextLength) {
+            Section("Clipboard History") {
+                retentionRow("Keep plain text", isOn: $viewModel.recordText, period: $viewModel.textRetention)
+                retentionRow("Keep images (text in images is searchable)", isOn: $viewModel.recordImages, period: $viewModel.imageRetention)
+                retentionRow("Keep file lists", isOn: $viewModel.recordFiles, period: $viewModel.filesRetention)
+                Picker("Maximum length per item", selection: $viewModel.maxTextLength) {
                     ForEach(maxLengthChoices, id: \.1) { title, value in
                         Text(title).tag(value)
                     }
                 }
             }
 
-            Section("Shortcut & Behavior") {
+            Section {
                 HStack {
-                    Text("Viewer Hotkey")
+                    Text("Viewer hotkey")
                     Spacer()
                     Button(viewModel.isRecordingHotKey ? "Press shortcut… (Esc to cancel)" : viewModel.viewerHotKey.displayString) {
                         viewModel.toggleHotKeyRecording()
                     }
                     .buttonStyle(.bordered)
+                    .foregroundStyle(viewModel.isRecordingHotKey ? Color.orange : Color.primary)
                     Button("Reset") {
                         viewModel.resetHotKey()
                     }
                     .buttonStyle(.borderless)
                 }
-
-                Toggle("Auto-paste on Return (↩)", isOn: $viewModel.autoPasteOnReturn)
-                Toggle("Move item to top when used", isOn: $viewModel.moveToTopOnUse)
-                Toggle("Ignore concealed / password-manager entries", isOn: $viewModel.ignoreConcealedContent)
-                Toggle("Ignore Universal Clipboard from other Apple devices", isOn: $viewModel.ignoreUniversalClipboard)
+                if viewModel.hotKeyFailed {
+                    Text("This shortcut is used by another app. Pick another one, or remove it there first.")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
                 Toggle(
                     "Launch BoltClip at login",
-                    isOn: Binding(
-                        get: { viewModel.launchAtLogin },
-                        set: { viewModel.setLaunchAtLogin($0) }
-                    )
+                    isOn: Binding(get: { viewModel.launchAtLogin }, set: { viewModel.setLaunchAtLogin($0) })
                 )
+            }
+
+            Section("Paste") {
+                Toggle("Paste into the current app on Return (↩)", isOn: $viewModel.autoPasteOnReturn)
+                Toggle("Move used items to the top of the list", isOn: $viewModel.moveToTopOnUse)
+            }
+
+            Section("Other Apple Devices") {
+                Toggle("Ignore text and images from other devices", isOn: $viewModel.ignoreRemoteTextAndImages)
+                Toggle("Ignore file lists from other devices", isOn: $viewModel.ignoreRemoteFiles)
+            }
+
+            Section("Privacy") {
+                Toggle("Ignore content marked as concealed (passwords)", isOn: $viewModel.ignoreConcealedContent)
+                ForEach(viewModel.sortedIgnoredApps, id: \.bundleID) { app in
+                    HStack {
+                        Text(app.name)
+                        Text(app.bundleID)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Remove") {
+                            viewModel.removeIgnoredApp(app.bundleID)
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                HStack {
+                    Button("Add App…") {
+                        viewModel.addIgnoredAppFromPanel()
+                    }
+                    Button("Restore Defaults") {
+                        viewModel.restoreDefaultIgnoredApps()
+                    }
+                }
             }
 
             Section("Accessibility") {
                 HStack {
                     Label(
-                        viewModel.hasAccessibility ? "Accessibility granted" : "Accessibility needed for auto-paste and ⌥↩ typing",
+                        viewModel.hasAccessibility ? "Accessibility granted" : "Accessibility is needed for auto-paste and ⌥↩ typing",
                         systemImage: viewModel.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundStyle(viewModel.hasAccessibility ? .green : .orange)
@@ -260,53 +319,42 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Ignored Apps") {
-                ForEach(viewModel.ignoredBundleIDs, id: \.self) { bundleID in
-                    HStack {
-                        Text(bundleID)
-                            .font(.system(.body, design: .monospaced))
-                        Spacer()
-                        Button(role: .destructive) {
-                            viewModel.removeIgnoredApp(bundleID)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                Button("Add Application…") {
-                    viewModel.addIgnoredAppFromPanel()
-                }
-            }
-
-            Section("Storage & About") {
+            Section {
                 HStack {
-                    Text("BoltClip \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") · MIT License · DouwanTech")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("About…") {
-                        onOpenAbout()
+                    Button("Clear All History Now…", role: .destructive) {
+                        viewModel.clearAll()
                     }
+                    Spacer()
                     Button("Reveal Data Folder") {
                         NSWorkspace.shared.open(BoltClipPaths.appSupportDirectory)
                     }
+                    Button("About…") {
+                        onOpenAbout()
+                    }
                 }
+                Text("BoltClip \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") · MIT License · DouwanTech")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 560)
-        .onChange(of: viewModel.recordText) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.recordImages) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.recordFiles) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.textRetention) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.imageRetention) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.filesRetention) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.autoPasteOnReturn) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.moveToTopOnUse) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.ignoreConcealedContent) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.ignoreUniversalClipboard) { _, _ in viewModel.persist() }
-        .onChange(of: viewModel.maxTextLength) { _, _ in viewModel.persist() }
+        .frame(width: 560, height: 620)
         .onAppear { viewModel.refreshPermissions() }
         .onDisappear { viewModel.stopRecordingHotKey() }
+    }
+
+    private func retentionRow(_ title: String, isOn: Binding<Bool>, period: Binding<RetentionPeriod>) -> some View {
+        HStack {
+            Toggle(title, isOn: isOn)
+            Spacer()
+            Picker("", selection: period) {
+                ForEach(RetentionPeriod.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 120)
+            .disabled(!isOn.wrappedValue)
+        }
     }
 }
