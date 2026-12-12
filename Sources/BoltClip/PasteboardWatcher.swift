@@ -2,133 +2,144 @@ import AppKit
 import BoltClipCore
 import Foundation
 
+/// Polls the general pasteboard and records each change that passes the capture rules.
 @MainActor
-public final class PasteboardWatcher {
+final class PasteboardWatcher {
     private let pasteboard: NSPasteboard
     private let database: HistoryDatabase
     private let imageVault: ImageVault
     private let settingsStore: SettingsStore
-    private let ocrService: OCRService
 
     private var timer: Timer?
     private var lastChangeCount: Int
-    public var isPaused: Bool = false
-    public var onHistoryChanged: (() -> Void)?
+    private var tracker = SourceAppTracker()
+    private var activationObserver: NSObjectProtocol?
+    private let imageQueue = DispatchQueue(label: "com.boltclip.app.capture-images", qos: .userInitiated)
 
-    public init(
+    var onHistoryChanged: (() -> Void)?
+
+    init(
         pasteboard: NSPasteboard = .general,
         database: HistoryDatabase,
         imageVault: ImageVault,
-        settingsStore: SettingsStore,
-        ocrService: OCRService
+        settingsStore: SettingsStore
     ) {
         self.pasteboard = pasteboard
         self.database = database
         self.imageVault = imageVault
         self.settingsStore = settingsStore
-        self.ocrService = ocrService
         self.lastChangeCount = pasteboard.changeCount
     }
 
-    public func start(interval: TimeInterval = 0.35) {
+    /// Whatever is on the clipboard at start is not recorded.
+    func start(interval: TimeInterval = 0.5) {
         stop()
         lastChangeCount = pasteboard.changeCount
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollOnce()
+        tracker.didActivate(Self.identity(of: NSWorkspace.shared.frontmostApplication), at: Date())
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.tracker.didActivate(Self.identity(of: NSWorkspace.shared.frontmostApplication), at: Date())
             }
+        }
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollOnce() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
 
-    public func stop() {
+    func stop() {
         timer?.invalidate()
         timer = nil
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
     }
 
-    public func markCurrentChangeCountAsSeen() {
+    /// Call right after BoltClip writes to the general pasteboard so the poller does not even look at it.
+    func markSelfWrite() {
         lastChangeCount = pasteboard.changeCount
     }
 
-    public func backfillPendingOCR() {
-        guard let pending = try? database.itemsNeedingOCR(limit: 100) else { return }
-        for item in pending {
-            scheduleOCRIfNeeded(for: item)
+    /// nil for BoltClip itself, so copies made inside BoltClip have no source app.
+    static func identity(of app: NSRunningApplication?) -> AppIdentity? {
+        guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else {
+            return nil
         }
+        return AppIdentity(bundleID: app.bundleIdentifier, name: app.localizedName, path: app.bundleURL?.path)
     }
 
     private func pollOnce() {
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
+        // A skipped change is consumed, never retried (so un-pausing records nothing copied during the pause).
         lastChangeCount = currentCount
-        guard !isPaused else { return }
 
         let settings = settingsStore.current
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let bundleID = frontApp?.bundleIdentifier
-        let appName = frontApp?.localizedName
+        guard !settings.isPaused else { return }
 
-        // Ignore copies coming from BoltClip itself.
-        if bundleID == BoltClipPaths.bundleIdentifier {
-            return
-        }
+        let frontmost = Self.identity(of: NSWorkspace.shared.frontmostApplication)
+        let source = tracker.source(at: Date(), frontmost: frontmost)
+        // Just after a switch the copy is credited to the previous app, so a password copied the moment a password
+        // manager comes forward would slip through. Skip when either app is ignored.
+        if settings.isIgnored(bundleID: source?.bundleID) || settings.isIgnored(bundleID: frontmost?.bundleID) { return }
 
-        guard let snapshot = PasteboardFilter.extractSnapshot(
-            from: pasteboard,
-            sourceBundleID: bundleID,
-            sourceAppName: appName,
-            settings: settings
-        ) else {
-            return
-        }
+        guard let content = PasteboardCapture.read(pasteboard, settings: settings) else { return }
+        let now = Date()
 
-        do {
-            let finalSnapshot: ClipSnapshot
-            let imageFilename: String?
+        switch content {
+        case .text(let text):
+            record(ClipSnapshot(
+                kind: .text, contentHash: ContentIdentity.text(text), textContent: text,
+                sourceAppBundleID: source?.bundleID, sourceAppName: source?.name, sourceAppPath: source?.path,
+                capturedAt: now
+            ), imageFilename: nil)
 
-            if snapshot.kind == .image, let rawData = snapshot.imageData {
-                let stored = try imageVault.store(rawImageData: rawData)
-                imageFilename = stored.filename
-                finalSnapshot = ClipSnapshot(
-                    kind: .image,
-                    contentHash: "image:" + stored.sha256,
-                    imageWidth: stored.width,
-                    imageHeight: stored.height,
-                    sourceAppBundleID: snapshot.sourceAppBundleID,
-                    sourceAppName: snapshot.sourceAppName,
-                    capturedAt: snapshot.capturedAt
-                )
-            } else {
-                imageFilename = nil
-                finalSnapshot = snapshot
+        case .files(let paths):
+            record(ClipSnapshot(
+                kind: .files, contentHash: ContentIdentity.files(paths), filePaths: paths,
+                sourceAppBundleID: source?.bundleID, sourceAppName: source?.name, sourceAppPath: source?.path,
+                capturedAt: now
+            ), imageFilename: nil)
+
+        case .image(let data):
+            // Hashing, lossless conversion and the file write happen off the main thread.
+            let vault = imageVault
+            let db = database
+            imageQueue.async { [weak self] in
+                // Storing and recording happen under the vault's file lock, so a concurrent delete can't remove the
+                // (content-named) file between the two.
+                let recorded: Bool = vault.withFileLock {
+                    guard let stored = try? vault.store(rawImageData: data) else { return false }
+                    let snapshot = ClipSnapshot(
+                        kind: .image, contentHash: ContentIdentity.image(storedSHA256: stored.sha256),
+                        imageWidth: stored.width, imageHeight: stored.height, byteSize: stored.capturedByteSize,
+                        sourceAppBundleID: source?.bundleID, sourceAppName: source?.name, sourceAppPath: source?.path,
+                        capturedAt: now
+                    )
+                    if (try? db.record(snapshot: snapshot, imageFilename: stored.filename)) != nil { return true }
+                    // Nothing recorded: leave no file behind unless another entry already uses it.
+                    if let refs = try? db.referencedImageFilenames(), !refs.contains(stored.filename) {
+                        vault.remove(filenames: [stored.filename])
+                    }
+                    return false
+                }
+                guard recorded else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.onHistoryChanged?() }
+                }
             }
-
-            let result = try database.record(
-                snapshot: finalSnapshot,
-                imageFilename: imageFilename,
-                moveToTopIfDuplicate: true
-            )
-            onHistoryChanged?()
-
-            if result.item.kind == .image && result.item.ocrText == nil {
-                scheduleOCRIfNeeded(for: result.item)
-            }
-        } catch {
-            // Silently ignore transient storage errors to keep the menu bar watcher resilient.
         }
     }
 
-    private func scheduleOCRIfNeeded(for item: ClipItem) {
-        guard item.kind == .image, let filename = item.imageFilename else { return }
-        let url = imageVault.fileURL(for: filename)
-        let db = database
-        let itemID = item.id
-        ocrService.recognizeText(at: url) { [weak self] recognized in
-            try? db.updateOCRText(itemID: itemID, text: recognized)
-            Task { @MainActor [weak self] in
-                self?.onHistoryChanged?()
-            }
-        }
+    private func record(_ snapshot: ClipSnapshot, imageFilename: String?) {
+        guard (try? database.record(snapshot: snapshot, imageFilename: imageFilename)) != nil else { return }
+        onHistoryChanged?()
     }
 }
